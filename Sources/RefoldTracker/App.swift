@@ -35,6 +35,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var hotKey: EventHotKeyRef?
     private var eventHandler: EventHandlerRef?
     private var pendingControlURLs: [URL] = []
+    private var statusContent: StatusItemContent?
+
+    /// Everything the menu bar item shows. `minutes` is nil when there is no session.
+    private struct StatusItemContent: Equatable {
+        let minutes: Int64?
+        let paused: Bool
+        let outOfSync: Bool
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         do {
@@ -43,31 +51,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let model = try TrackerModel(database: database, initial: database.load(), adapter: adapter)
             self.model = model
             adapter.onOpenBrowser = { [weak self] in self?.closePanel() }
-            // Keep the status item anchor stable when the title or tracking state changes.
-            item = NSStatusBar.system.statusItem(withLength: 112)
-            item?.button?.image = NSImage(systemSymbolName: "stopwatch", accessibilityDescription: "Refold Tracker")
+            // The item is only as wide as its content, so its width changes with the tracking state.
+            // An open panel is realigned by the didResize observer below.
+            item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+            item?.button?.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
             item?.button?.target = self
             item?.button?.action = #selector(togglePanel)
             setupPanel(model: model)
             pendingControlURLs.forEach(handleControlURL)
             pendingControlURLs.removeAll()
             subscription = model.$elapsedMs.combineLatest(model.$state).sink { [weak self] elapsed, state in
-                self?.item?.button?.title = state.active == nil ? " Refold" : " " + durationText(elapsed)
-                self?.item?.button?.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
                 let paused = state.active?.pausedAt != nil
-                self?.item?.button?.image = NSImage(systemSymbolName: paused ? "pause.circle" : "stopwatch",
-                                                   accessibilityDescription: paused ? "Tracking paused" : "Refold Tracker")
-                self?.item?.button?.image?.size = NSSize(width: 16, height: 16)
+                self?.updateStatusItem(StatusItemContent(
+                    minutes: state.active == nil ? nil : elapsed / 60_000,
+                    paused: paused,
+                    outOfSync: state.entries.contains(where: \.needsAttention)
+                ))
                 self?.setTimerActive(state.active != nil && !paused)
             }
             NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(willSleep),
                                                                name: NSWorkspace.willSleepNotification, object: nil)
             NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake),
                                                                name: NSWorkspace.didWakeNotification, object: nil)
+            // The panel opens without activating us, so didResignActive alone misses app switches.
+            NSWorkspace.shared.notificationCenter.addObserver(
+                forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+            ) { [weak self] notification in
+                let app = notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                guard app?.processIdentifier != ProcessInfo.processInfo.processIdentifier else { return }
+                MainActor.assumeIsolated { self?.closePanel() }
+            }
             NotificationCenter.default.addObserver(
                 forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated { self?.closePanel() }
+            }
+            NotificationCenter.default.addObserver(
+                forName: NSWindow.didResizeNotification, object: nil, queue: .main
+            ) { [weak self] notification in
+                let window = notification.object as? NSWindow
+                MainActor.assumeIsolated { self?.statusWindowDidResize(window) }
             }
             registerShortcut()
         } catch {
@@ -76,6 +99,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             alert.informativeText = error.localizedDescription + "\nYour data has not been reset."
             alert.runModal()
             NSApp.terminate(nil)
+        }
+    }
+
+    private func updateStatusItem(_ content: StatusItemContent) {
+        // Called every second while tracking, but the visible content changes at most once a minute.
+        guard content != statusContent, let button = item?.button else { return }
+        statusContent = content
+
+        let symbol: String?
+        var label = "Refold Tracker"
+        if let minutes = content.minutes {
+            symbol = content.paused ? "pause.circle" : nil
+            button.title = content.paused ? " \(minutes)" : "\(minutes)"
+            label += ", \(minutes) \(minutes == 1 ? "minute" : "minutes")"
+            if content.paused { label += ", paused" }
+        } else {
+            symbol = content.outOfSync ? "exclamationmark.triangle" : "stopwatch"
+            button.title = ""
+        }
+        if content.outOfSync { label += ", entry out of sync with Refold" }
+
+        let image = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+        image?.size = NSSize(width: 16, height: 16)
+        button.image = image
+        button.imagePosition = content.minutes == nil ? .imageOnly : content.paused ? .imageLeading : .noImage
+        button.toolTip = content.outOfSync ? "An entry is out of sync with Refold" : nil
+        button.setAccessibilityLabel(label)
+    }
+
+    private func statusWindowDidResize(_ window: NSWindow?) {
+        guard let window, window === item?.button?.window, panel?.isVisible == true else { return }
+        // Wait for the button to be laid out in its resized window before reading its position.
+        DispatchQueue.main.async { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.panel?.isVisible == true else { return }
+                self.updatePanelFrame()
+            }
         }
     }
 
@@ -150,18 +210,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func showPanel(using button: NSStatusBarButton? = nil) {
         guard let panel, let button = button ?? item?.button, !panel.isVisible else { return }
+        // "Learned today" depends on the clock, so recompute it even if no data changed.
+        model?.objectWillChange.send()
         panel.contentView?.layoutSubtreeIfNeeded()
         updatePanelFrame(under: button)
-        // Activating while the Refold web window is open makes macOS switch to the
-        // Space containing that window. Present the panel without key/app activation
-        // in that case; the click inside it activates the app on the current Space.
-        let browserOpen = model?.adapter.hasVisibleBrowserWindow == true
-        if browserOpen {
-            panel.orderFront(nil)
-        } else {
-            NSApp.activate(ignoringOtherApps: true)
-            panel.makeKeyAndOrderFront(nil)
-        }
+        // Never activate the app here: activation makes macOS switch to the Space that
+        // holds the Refold web window. A nonactivating panel can still take keyboard focus.
+        panel.orderFrontRegardless()
+        panel.makeKey()
         installDismissMonitors()
     }
 
@@ -186,18 +242,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             MainActor.assumeIsolated {
                 guard let self, let panel = self.panel, panel.isVisible else { return event }
                 if event.window === panel {
-                    if !NSApp.isActive {
-                        NSApp.activate(ignoringOtherApps: true)
-                    }
                     if !panel.isKeyWindow {
                         panel.makeKey()
                     }
                     return event
                 }
                 if self.isPanelWindow(event.window, panel: panel) {
-                    if !NSApp.isActive {
-                        NSApp.activate(ignoringOtherApps: true)
-                    }
                     return event
                 }
                 if let button = self.item?.button, event.window === button.window {

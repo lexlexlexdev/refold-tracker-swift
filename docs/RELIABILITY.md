@@ -36,9 +36,20 @@ the real Refold site; it is not a restricted kiosk.
   Unobserved time is not counted. Checkpoints can lose up to about five seconds while the
   event loop is responsive; a blocked process may have an older checkpoint.
 - Offline pending entries stay local. An uncertain POST is **not retried automatically**.
-  Refresh reconciles a unique matching new server entry against the pre-request history.
-  An ambiguous result must be checked on the website; the app does not guarantee server-side
-  exactly-once semantics.
+  Instead the app re-reads history (read-only) after about 3, 10 and 25 seconds, then
+  less often while history cannot be loaded, until the entry has a verdict:
+  - **Registered:** a unique new match exists; the entry is marked saved.
+  - **Missing:** absent at least 20 seconds after the failure, and loaded history reaches
+    back past the entry's day. **Send to Refold** checks history again, then sends once.
+  - **Conflict:** the same activity and start time exists but is not a unique new match.
+    Sending is blocked; **Dismiss** removes only the local copy.
+  - **Unverifiable:** loaded history does not reach the entry's day. **Resend…** asks for
+    confirmation, because it can create a duplicate.
+- The menu bar shows a warning triangle while an entry needs attention (the pause icon
+  or running minutes take priority). Every resend needs a button press and is never queued. It preserves
+  duration, date, start time and activity, and the sending state is committed first.
+  A server that finishes a timed-out request after the check could still cause a duplicate.
+- A save Refold confirmed stays saved even if the following history refresh fails.
 - Duration edits are journaled before sending. External changes detected on refresh are
   not overwritten. There is still a race without server-side conditional updates.
 - A storage error blocks further tracking and requests; existing files are never reset.
@@ -63,10 +74,15 @@ Fixed mappings: Anki → 60202 (Vocab Study); Podcast / video listening → 3010
 (Freeflow Listening); 문법 / 읽기 / 쓰기 / 발음 → 20101 (Interactive Reading). Language `ko`.
 Date and start time are formatted in `Asia/Seoul`, matching the inspected account.
 Refold is responsible for grouping the saved entry using its configured day boundary.
+"Learned today" and the dates in recent entries use a study day from 6:00 to 6:00 Seoul
+time, computed from the entry's date and start time. A session belongs to the day it
+started in, even if it runs past 6:00. Entries without a start time fall back to Refold's
+`groupedDate`, then to the calendar date.
+This display metadata does not alter save/edit payloads or action-change detection.
 
 The app reads recent history and offers duration-only editing for these exact mappings.
 Other record fields are preserved. Confirmed local and server deletion is available in
 the edit window. Server deletions are journaled and are not blindly retried after a crash
 or uncertain response. Absence from recent history alone is not proof of deletion.
-There is no blind resend button,
-or automatic mutation merely from opening the app without pending user-created work.
+There is no automatic resend of uncertain saves, or automatic mutation merely from opening
+the app without pending user-created work.

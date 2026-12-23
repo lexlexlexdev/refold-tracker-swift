@@ -33,9 +33,44 @@ enum Delivery: String, Codable {
         case .pending: return "Waiting to sync"
         case .sending: return "Saving…"
         case .synced: return "Saved to Refold"
-        case .uncertain: return "Unknown result — check history"
+        case .uncertain: return "Not confirmed — checking Refold…"
         case .review: return "Recovered — review duration"
         }
+    }
+}
+
+/// Outcome of looking for an unconfirmed save in Refold history. Stored only while it needs the user.
+enum SyncProblem: String, Codable {
+    case missing, conflict, unverifiable
+    var label: String {
+        switch self {
+        case .missing: return "Out of sync — not registered in Refold"
+        case .conflict: return "Similar entry already in Refold — check it there"
+        case .unverifiable: return "Too old to verify — check Refold"
+        }
+    }
+}
+
+enum HistoryCheck: Equatable {
+    case registered(String), problem(SyncProblem), tooEarly
+}
+
+/// A study day runs from 6:00 to 6:00 Seoul time. Used for totals and display only;
+/// requests to Refold keep the calendar date.
+enum LearningDay {
+    static let startHour = 6
+
+    static func containing(_ date: Date) -> String {
+        // Seoul has no daylight saving, so a fixed shift is exact.
+        LocalEntry.format(date.addingTimeInterval(-Double(startHour) * 3_600), pattern: "yyyy-MM-dd")
+    }
+
+    static func of(date: String, startTime: String) -> String? {
+        let parser = DateFormatter()
+        parser.locale = Locale(identifier: "en_US_POSIX")
+        parser.timeZone = TimeZone(identifier: "Asia/Seoul")!
+        parser.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return parser.date(from: "\(date) \(startTime)").map(containing)
     }
 }
 
@@ -51,6 +86,29 @@ struct LocalEntry: Codable, Identifiable {
     var remoteID: String?
     var error: String?
     var knownRemoteIDs: [String] = []
+    var failedAt: Date?
+    var problem: SyncProblem?
+
+    var learningDay: String { LearningDay.containing(startedAt) }
+
+    var needsAttention: Bool { delivery == .uncertain && problem != nil }
+
+    /// A request that timed out may still finish on the server, so absence counts only after this.
+    static let settleSeconds: TimeInterval = 20
+
+    func check(against history: [RemoteEntry], now: Date = Date()) -> HistoryCheck {
+        let fresh = history.filter { !knownRemoteIDs.contains($0.id) && $0.matches(self) }
+        if fresh.count == 1 { return .registered(fresh[0].id) }
+        // Same activity and start second is the same session, even if renamed or edited on the website.
+        if history.contains(where: {
+            $0.activityId == String(action.activityID) && $0.attributedDate == attributedDate
+                && $0.startTime == startTime
+        }) { return .problem(.conflict) }
+        if let failedAt, now.timeIntervalSince(failedAt) < Self.settleSeconds { return .tooEarly }
+        // History is paginated: absence is meaningful only if it reaches back past this entry's day.
+        let covered = history.contains { $0.attributedDate < attributedDate }
+        return .problem(covered ? .missing : .unverifiable)
+    }
 
     init(action: TrackingAction, now: Date = Date()) {
         self.action = action
@@ -78,6 +136,19 @@ struct RemoteEntry: Codable, Identifiable, Equatable {
     var attributedDate: String
     var startTime: String?
     var note: String?
+    var groupedDate: String?
+
+    var learningDay: String {
+        startTime.flatMap { LearningDay.of(date: attributedDate, startTime: $0) } ?? groupedDate ?? attributedDate
+    }
+
+    // Learning-day grouping is display metadata, not a change to the saved action.
+    static func == (lhs: RemoteEntry, rhs: RemoteEntry) -> Bool {
+        lhs.id == rhs.id && lhs.name == rhs.name && lhs.activityId == rhs.activityId
+            && lhs.activityName == rhs.activityName && lhs.durationMs == rhs.durationMs
+            && lhs.languageCode == rhs.languageCode && lhs.attributedDate == rhs.attributedDate
+            && lhs.startTime == rhs.startTime && lhs.note == rhs.note
+    }
 
     var isInScope: Bool {
         languageCode == "ko" && TrackingAction.allCases.contains {

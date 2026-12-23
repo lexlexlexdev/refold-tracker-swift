@@ -51,17 +51,14 @@ final class RefoldAdapter: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindo
             window.title = "Refold — sign in"
             window.contentView = webView
             window.isReleasedWhenClosed = false
+            // Reopening brings the window to the current Space instead of jumping to its old one.
+            window.collectionBehavior.insert(.moveToActiveSpace)
             window.center()
             loginWindow = window
         }
         onOpenBrowser?()
         loginWindow?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
-    }
-
-    var hasVisibleBrowserWindow: Bool {
-        (loginWindow?.isVisible ?? false) || (loginWindow?.isMiniaturized ?? false)
-            || popupWindows.values.contains { $0.isVisible || $0.isMiniaturized }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
@@ -87,6 +84,7 @@ final class RefoldAdapter: NSObject, WKNavigationDelegate, WKUIDelegate, NSWindo
         window.title = "Refold — sign in"
         window.contentView = popup
         window.isReleasedWhenClosed = false
+        window.collectionBehavior.insert(.moveToActiveSpace)
         window.delegate = self
         popupWindows[ObjectIdentifier(popup)] = window
         window.center()
