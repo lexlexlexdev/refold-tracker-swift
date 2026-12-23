@@ -13,6 +13,8 @@ struct TrackerView: View {
     @State private var editTarget: EditTarget?
     @State private var confirmingCancel = false
     @State private var cancelSessionID: UUID?
+    @State private var confirmingResend = false
+    @State private var resendEntry: LocalEntry?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -20,7 +22,11 @@ struct TrackerView: View {
                 Text("Refold Tracker").font(.headline)
                 Spacer()
                 Text("Korean").foregroundStyle(.secondary)
-                Circle().fill(model.connected ? Color.green : Color.orange).frame(width: 7, height: 7)
+                Text("🇰🇷").font(.system(size: 14))
+                    .grayscale(model.connected ? 0 : 1)
+                    .opacity(model.connected ? 1 : 0.45)
+                    .help(model.connected ? "Connected to Refold" : "Not connected to Refold")
+                    .accessibilityLabel(model.connected ? "Connected to Refold" : "Not connected to Refold")
             }
             VStack(alignment: .leading, spacing: 14) {
                 if let active = model.state.active {
@@ -100,8 +106,29 @@ struct TrackerView: View {
                                 editable: !model.syncing && [.pending, .review].contains(entry.delivery)) {
                                 editTarget = EditTarget(id: entry.id.uuidString, local: entry)
                             }
-                            Text(entry.delivery.label).font(.caption).foregroundStyle(.orange)
+                            Text("\(entry.learningDay) · \(entry.startTime)").font(.caption).foregroundStyle(.secondary)
+                            Text(entry.needsAttention ? entry.problem!.label : entry.delivery.label)
+                                .font(.caption).foregroundStyle(.orange)
                             if let error = entry.error { Text(error).font(.caption).foregroundStyle(.secondary) }
+                            if entry.needsAttention {
+                                Group {
+                                    switch entry.problem {
+                                    case .missing:
+                                        Button("Send to Refold") { Task { await model.sync(resending: entry.id) } }
+                                            .help("Checks history once more, then sends this entry")
+                                    case .unverifiable:
+                                        Button("Resend…") {
+                                            resendEntry = entry
+                                            confirmingResend = true
+                                        }
+                                    default:
+                                        Button("Dismiss") { model.deleteLocal(entry.id) }
+                                            .help("Removes only the local copy; Refold is not changed")
+                                    }
+                                }
+                                .font(.caption)
+                                .disabled(model.syncing || !model.storageHealthy)
+                            }
                         }
                     }
                     ForEach(Array(model.state.remoteEntries.filter(\.isInScope).prefix(20))) { entry in
@@ -112,7 +139,7 @@ struct TrackerView: View {
                                 editable: pending == nil && deletion == nil && !model.syncing) {
                                 editTarget = EditTarget(id: entry.id, remote: entry)
                             }
-                            Text("\(entry.attributedDate) · \(entry.startTime ?? "—")").font(.caption).foregroundStyle(.secondary)
+                            Text("\(entry.learningDay) · \(entry.startTime ?? "—")").font(.caption).foregroundStyle(.secondary)
                             if let pending {
                                 Text("Requested: \(durationText(pending.desiredDurationMs)) — not confirmed")
                                     .font(.caption).foregroundStyle(.secondary)
@@ -160,6 +187,19 @@ struct TrackerView: View {
             }
         } message: {
             Text("The current session will be discarded without saving to Refold. This cannot be undone.")
+        }
+        .alert("Resend this entry?", isPresented: $confirmingResend) {
+            Button("Cancel", role: .cancel) { resendEntry = nil }
+            Button("Resend") {
+                if let id = resendEntry?.id {
+                    Task { await model.sync(resending: id) }
+                }
+                resendEntry = nil
+            }
+        } message: {
+            if let entry = resendEntry {
+                Text("\(entry.action.name) · \(durationText(entry.durationMs))\n\(entry.attributedDate) · \(entry.startTime)\n\nLoaded history does not reach back to this date, so the app cannot tell whether it was saved. Check Refold first: resending can create a duplicate if the original save succeeded. The original duration, date and start time will be preserved.")
+            }
         }
         .sheet(item: $editTarget) { target in
             DurationEditor(target: target, save: { duration in

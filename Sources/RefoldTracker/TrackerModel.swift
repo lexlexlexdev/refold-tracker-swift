@@ -15,6 +15,8 @@ final class TrackerModel: ObservableObject {
     private var monotonicStart: TimeInterval?
     private var accumulatedMs: Int64 = 0
     private var lastCheckpoint: TimeInterval = 0
+    private var syncQueued = false
+    private var checkTask: Task<Void, Never>?
 
     init(database: Database, initial: Snapshot, adapter: RefoldAdapter) throws {
         self.database = database
@@ -29,6 +31,8 @@ final class TrackerModel: ObservableObject {
         }
         for i in recovered.entries.indices where recovered.entries[i].delivery == .sending {
             recovered.entries[i].delivery = .uncertain
+            recovered.entries[i].failedAt = Date()
+            recovered.entries[i].problem = nil
         }
         try database.save(recovered)
         state = recovered
@@ -40,23 +44,23 @@ final class TrackerModel: ObservableObject {
     var menuTitle: String { state.active == nil ? "" : durationText(elapsedMs) }
 
     var learnedTodayMs: Int64 {
-        let today = LocalEntry.format(Date(), pattern: "yyyy-MM-dd")
+        let today = LearningDay.containing(Date())
         let todaysRemote = state.remoteEntries.filter {
-            $0.isInScope && $0.attributedDate == today
+            $0.isInScope && $0.learningDay == today
         }
         let remoteTotal = todaysRemote.reduce(Int64(0)) {
             $0 + max(0, $1.durationMs)
         }
         let localTotal = state.entries
             .filter { entry in
-                guard entry.attributedDate == today else { return false }
+                guard entry.learningDay == today else { return false }
                 if let remoteID = entry.remoteID,
                    todaysRemote.contains(where: { $0.id == remoteID }) { return false }
                 return !todaysRemote.contains(where: { $0.matches(entry) })
             }
             .reduce(Int64(0)) { $0 + max(0, $1.durationMs) }
         let activeTotal = state.active.map {
-            $0.attributedDate == today ? max(0, elapsedMs) : 0
+            $0.learningDay == today ? max(0, elapsedMs) : 0
         } ?? 0
         return remoteTotal + localTotal + activeTotal
     }
@@ -181,7 +185,7 @@ final class TrackerModel: ObservableObject {
 
     func deleteLocal(_ id: UUID) {
         guard !syncing, let entry = state.entries.first(where: { $0.id == id }),
-              [.pending, .review].contains(entry.delivery) else { return }
+              [.pending, .review].contains(entry.delivery) || entry.needsAttention else { return }
         var next = state
         next.entries.removeAll { $0.id == id }
         _ = commit(next)
@@ -196,35 +200,60 @@ final class TrackerModel: ObservableObject {
         if commit(next) { Task { await sync() } }
     }
 
-    func sync() async {
-        guard !syncing, storageHealthy else { return }
+    func sync(resending resendID: UUID? = nil) async {
+        guard storageHealthy else { return }
+        guard !syncing else {
+            // Do not lose a new entry's first save because a history check is running.
+            // A resend is never queued: it needs the user's press each time.
+            if resendID == nil { syncQueued = true }
+            return
+        }
+        if let resendID {
+            guard state.entries.contains(where: { $0.id == resendID && $0.needsAttention }) else { return }
+        }
         syncing = true
-        defer { syncing = false }
+        defer { finishSyncing() }
         do {
             try await refresh()
-            let ids = state.entries.filter { $0.delivery == .pending || $0.delivery == .uncertain }.map(\.id)
+            checkUnconfirmed()
+            // Unconfirmed entries are sent again only when the user asked for that exact entry.
+            let ids = state.entries.filter {
+                $0.delivery == .pending || ($0.id == resendID && $0.needsAttention)
+            }.map(\.id)
             for id in ids {
                 guard storageHealthy, let index = state.entries.firstIndex(where: { $0.id == id }) else { return }
                 let entry = state.entries[index]
                 if entry.delivery == .uncertain {
-                    reconcile(id: id)
-                    continue
+                    // checkUnconfirmed() has just compared it with fresh history.
+                    guard entry.problem == .missing || entry.problem == .unverifiable else { continue }
                 }
                 guard canWrite else { message = "Refold changed: write operations not found."; return }
                 // Persist the pre-request history and sending state before the POST.
                 var next = state
                 next.entries[index].knownRemoteIDs = state.remoteEntries.map(\.id)
                 next.entries[index].delivery = .sending
+                next.entries[index].error = nil
+                next.entries[index].problem = nil
+                next.entries[index].failedAt = nil
                 guard commit(next) else { return }
                 do {
                     try await adapter.save(entry)
-                    updateEntry(id) { $0.delivery = .synced; $0.error = nil }
-                    try await refresh()
-                    reconcile(id: id)
                 } catch {
-                    updateEntry(id) { $0.delivery = .uncertain; $0.error = error.localizedDescription }
                     // A timeout is not evidence that the server did not save the entry.
-                    if (try? await refresh()) != nil { reconcile(id: id) }
+                    updateEntry(id) {
+                        $0.delivery = .uncertain
+                        $0.error = error.localizedDescription
+                        $0.failedAt = Date()
+                    }
+                    if (try? await refresh()) != nil { checkUnconfirmed() }
+                    continue
+                }
+                // Refold confirmed the save; a failed refresh below must not cast doubt on it.
+                updateEntry(id) { $0.delivery = .synced; $0.error = nil }
+                try await refresh()
+                if let saved = state.entries.first(where: { $0.id == id }),
+                   case .registered(let remoteID) = saved.check(against: state.remoteEntries) {
+                    updateEntry(id) { $0.remoteID = remoteID }
                 }
             }
             for edit in state.remoteEdits {
@@ -301,13 +330,58 @@ final class TrackerModel: ObservableObject {
         message = nil
     }
 
-    private func reconcile(id: UUID) {
-        guard let entry = state.entries.first(where: { $0.id == id }) else { return }
-        let candidates = state.remoteEntries.filter {
-            !entry.knownRemoteIDs.contains($0.id) && $0.matches(entry)
+    /// Read-only: compares unconfirmed saves with the history that was just loaded.
+    private func checkUnconfirmed() {
+        for entry in state.entries where entry.delivery == .uncertain {
+            switch entry.check(against: state.remoteEntries) {
+            case .registered(let remoteID):
+                updateEntry(entry.id) {
+                    $0.delivery = .synced; $0.remoteID = remoteID; $0.error = nil; $0.problem = nil
+                }
+            case .problem(let problem):
+                if entry.problem != problem { updateEntry(entry.id) { $0.problem = problem } }
+            case .tooEarly:
+                break
+            }
         }
-        guard candidates.count == 1 else { return }
-        updateEntry(id) { $0.delivery = .synced; $0.remoteID = candidates[0].id; $0.error = nil }
+    }
+
+    private var hasUncheckedEntries: Bool {
+        state.entries.contains { $0.delivery == .uncertain && $0.problem == nil }
+    }
+
+    private func finishSyncing() {
+        syncing = false
+        if syncQueued {
+            syncQueued = false
+            Task { await sync() }
+        }
+        scheduleChecks()
+    }
+
+    /// Re-reads history until every unconfirmed save has a verdict. Never sends anything.
+    private func scheduleChecks() {
+        guard checkTask == nil, hasUncheckedEntries else { return }
+        checkTask = Task { [weak self] in
+            var delays: [UInt64] = [3, 7, 15, 60]
+            while true {
+                let delay = delays.isEmpty ? 300 : delays.removeFirst()
+                try? await Task.sleep(nanoseconds: delay * 1_000_000_000)
+                guard let self else { return }
+                guard self.storageHealthy, self.hasUncheckedEntries else { break }
+                guard !self.syncing else { continue }
+                self.syncing = true
+                do {
+                    try await self.refresh()
+                    self.checkUnconfirmed()
+                } catch {
+                    self.connected = false
+                    self.message = error.localizedDescription
+                }
+                self.finishSyncing()
+            }
+            self?.checkTask = nil
+        }
     }
 
     private func updateEntry(_ id: UUID, change: (inout LocalEntry) -> Void) {

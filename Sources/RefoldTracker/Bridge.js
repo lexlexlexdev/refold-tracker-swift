@@ -66,6 +66,7 @@
           id: String(item.id), name: item.name, activityId: String(item.activityId),
           activityName: item.activityName, durationMs: Math.round(item.durationMs),
           languageCode: item.languageCode, attributedDate: item.attributedDate,
+          groupedDate: item.groupedDate || null,
           startTime: item.startTime || null, note: item.note || null
         });
         hasTimeline = true;
